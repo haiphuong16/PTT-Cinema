@@ -379,6 +379,10 @@ def register_console(
                 )
 
             if name == "showtimes":
+                movie = fetch_one("SELECT duration_minutes FROM movies WHERE id=%s", (values['movie_id'],))
+                if not movie:
+                    abort(400, description='Phim không tồn tại.')
+                values['end_time'] = values['start_time'] + timedelta(minutes=movie['duration_minutes'])
                 if values["end_time"] <= values["start_time"]:
                     abort(
                         400,
@@ -411,6 +415,10 @@ def register_console(
                         )
 
             if name == "promotions":
+                if record_id:
+                    old = fetch_one("SELECT * FROM promotions WHERE id=%s", (record_id,))
+                    if old and old['used_count']>0 and any(values[k]!=old[k] for k in ('code','discount_type','discount_value','min_order_amount','target_audience','start_date','max_uses')):
+                        abort(409, description='Mã đã có người dùng; chỉ được gia hạn hoặc ngừng.')
                 if values["end_date"] <= values["start_date"]:
                     abort(
                         400,
@@ -498,6 +506,23 @@ def register_console(
         cursor = connection.cursor()
 
         try:
+            if name == 'showtimes' and request.method != 'DELETE' and values['status']=='Mở bán':
+                # 15 minutes cleanup buffer; serialize competing schedule writes for a room.
+                cursor.execute('SELECT id FROM rooms WHERE id=%s FOR UPDATE',(values['room_id'],))
+                if not cursor.fetchone():
+                    abort(400, description='Phòng không tồn tại.')
+                cursor.execute("""SELECT id FROM showtimes WHERE room_id=%s AND status='Mở bán' AND id<>%s
+                    AND start_time<%s+INTERVAL 15 MINUTE AND end_time+INTERVAL 15 MINUTE>%s LIMIT 1 FOR UPDATE""",
+                    (values['room_id'],record_id or 0,values['end_time'],values['start_time']))
+                if cursor.fetchone():
+                    abort(409, description='Trùng lịch phòng (gồm 15 phút dọn phòng).')
+                day = 'Cuối tuần' if values['start_time'].weekday()>=5 else 'Thường'
+                cursor.execute("""SELECT DISTINCT s.seat_type FROM seats s WHERE s.room_id=%s AND s.is_blocked=0 AND NOT EXISTS
+                    (SELECT 1 FROM ticket_prices p WHERE p.seat_type=s.seat_type AND p.format=%s AND p.day_type IN (%s,'Thường')
+                    AND DATE(p.effective_from)<=DATE(%s) AND TIME(%s) BETWEEN p.time_from AND p.time_to)""",
+                    (values['room_id'],values['format'],day,values['start_time'],values['start_time']))
+                if cursor.fetchall():
+                    abort(409, description='Chưa cấu hình giá cho một hoặc nhiều loại ghế.')
             if request.method == "DELETE":
                 cursor.execute(
                     f"DELETE FROM `{table}` WHERE id = %s",
@@ -539,6 +564,11 @@ def register_console(
                     tuple(values.values()) + (record_id,),
                 )
 
+            if name=='promotions' and request.method!='DELETE' and data.get('notify_customers')=='on' and values['status']=='Hoạt động':
+                cursor.execute("""INSERT INTO notifications(recipient_id,type,channel,content,status,sent_at)
+                    SELECT id,'Khuyến mãi','push',%s,'Đã gửi',NOW() FROM users
+                    WHERE role='Khách hàng' AND status='Hoạt động' AND notification_preference='push'""",
+                    (f"Mã ưu đãi {values['code']} đang hoạt động.",))
             connection.commit()
 
         except Exception:
