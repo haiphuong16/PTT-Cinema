@@ -1,3 +1,5 @@
+> Bản đối chiếu báo cáo: xem README_RA_SOAT.md và RA_SOAT_32_USE_CASE.md. Nội dung bên dưới mô tả bản nền trước khi sửa; nếu có khác biệt, ưu tiên README_RA_SOAT.md.
+
 # PTT Cinema — Bản sửa luồng đặt vé
 
 1. Giải nén ZIP vào một thư mục mới và mở thư mục có `app.py` trong VS Code. Gói này đã gồm giao diện `public/` và SQL. Nếu đã cấu hình `.env` ở thư mục cũ, chép tệp đó sang thư mục mới, cùng cấp với `app.py`.
