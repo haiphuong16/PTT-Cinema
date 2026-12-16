@@ -5,7 +5,6 @@ from decimal import ROUND_HALF_UP
 from hashlib import sha256
 from io import BytesIO
 from secrets import token_hex
-import os
 
 import qrcode
 from flask import abort, g, jsonify, request, send_file
@@ -90,7 +89,7 @@ def register_booking_flow(app, get_db, fetch_all, fetch_one, login_required, sen
             SELECT b.*, s.start_time,s.format,m.id AS movie_id,m.title,r.name AS room,c.name AS cinema,
                    u.full_name,u.email, s.start_time>NOW() AS future,
                    s.start_time>=NOW()+INTERVAL 2 HOUR AS cancel_window,
-                   s.end_time<=NOW() AS ended, GREATEST(0,TIMESTAMPDIFF(SECOND,NOW(),b.hold_until)) AS hold_seconds,
+                   s.end_time<=NOW() AS ended,
                    EXISTS(SELECT 1 FROM reviews v WHERE v.user_id=b.user_id AND v.movie_id=m.id) AS reviewed,
                    (SELECT p.amount FROM payments p WHERE p.booking_id=b.id AND p.status='Thành công'
                     ORDER BY p.id LIMIT 1) AS paid_amount,
@@ -125,10 +124,6 @@ def register_booking_flow(app, get_db, fetch_all, fetch_one, login_required, sen
                      all(t["status"] != "Đã sử dụng" for t in tickets)))),
                 "canReview": bool(row["ended"] and status == PAID and not row["reviewed"]),
                 "refundStatus": row["refund_status"], "paidAmount": int(row["paid_amount"] or 0),
-                "demoPayment": os.getenv("DEMO_PAYMENTS") == "1" and status == PENDING,
-                "holdSeconds": int(row["hold_seconds"]), "createdDate": row['created_at'].date().isoformat(),
-                "combos": [{"name":c['name'],"quantity":c['quantity'],"price":int(c['unit_price'])} for c in fetch_all("SELECT c.name,bc.quantity,bc.unit_price FROM booking_combos bc JOIN combos c ON c.id=bc.combo_id WHERE bc.booking_id=%s",(row['id'],))],
-                "payments": [{"method":v['method'],"status":v['status'],"amount":int(v['amount']),"simulated":(v['txn_ref'] or '').startswith('DEMO-')} for v in fetch_all("SELECT method,status,amount,txn_ref FROM payments WHERE booking_id=%s ORDER BY id DESC",(row['id'],))],
             })
         return results
 
@@ -317,7 +312,7 @@ def register_booking_flow(app, get_db, fetch_all, fetch_one, login_required, sen
                     reason = reason or ("Khách hàng yêu cầu hủy" if uid is not None else "Admin hủy đơn")
                     if status==PAID:
                         payment = first(cursor, """
-                            SELECT id,amount,gateway_txn_id FROM payments WHERE booking_id=%s AND status='Thành công'
+                            SELECT id,amount FROM payments WHERE booking_id=%s AND status='Thành công'
                             ORDER BY id LIMIT 1 FOR UPDATE
                         """, (bid,))
                         if not payment:
@@ -325,12 +320,7 @@ def register_booking_flow(app, get_db, fetch_all, fetch_one, login_required, sen
                         if not first(cursor,"SELECT id FROM refunds WHERE payment_id=%s LIMIT 1 FOR UPDATE",(payment["id"],)):
                             cursor.execute("INSERT INTO refunds (payment_id,amount,reason) VALUES (%s,%s,%s)",
                                            (payment["id"],payment["amount"],reason))
-                        if (payment.get('gateway_txn_id') or '').startswith('DEMO-'):
-                            cursor.execute("UPDATE refunds SET status='Đã hoàn tiền',refund_txn_id=%s,refunded_at=NOW() WHERE payment_id=%s AND status='Chờ xử lý'",('DEMO-R-'+token_hex(12),payment['id']))
-                            notify(cursor,owner,'Hoàn tiền',f'Đơn {code} đã hoàn tiền mô phỏng.')
                     free(cursor,order,CANCELLED,reason)
-                    if status==PAID and (payment.get('gateway_txn_id') or '').startswith('DEMO-'):
-                        cursor.execute("UPDATE tickets SET status='Đã hoàn tiền' WHERE booking_id=%s AND status='Đã hủy'",(bid,))
                     notify(cursor,owner,"Hủy đơn",f"Đơn {code} đã hủy.")
                 elif action == "refund":
                     if status!=CANCELLED:
@@ -352,43 +342,6 @@ def register_booking_flow(app, get_db, fetch_all, fetch_one, login_required, sen
             except Exception:
                 db.rollback()
                 raise
-
-    @app.post("/api/bookings/<code>/demo-payment")
-    @login_required
-    def demo_payment(code):
-        uid = customer()
-        if os.getenv("DEMO_PAYMENTS") != "1":
-            abort(404)
-        data = body()
-        method, result = data.get("method"), data.get("result")
-        if not isinstance(method,str) or method not in METHODS or result not in ("success", "failure"):
-            abort(400, description="Phương thức hoặc kết quả không hợp lệ.")
-        expire_due()
-        db = get_db()
-        with db.cursor(dictionary=True) as cursor:
-            try:
-                order = first(cursor, "SELECT id,showtime_id FROM bookings WHERE booking_code=%s AND user_id=%s", (code,uid))
-                if not order:
-                    abort(404)
-                show = lock_showtime(cursor, order['showtime_id'])
-                b = first(cursor,"SELECT *,hold_until>NOW() AS active FROM bookings WHERE id=%s FOR UPDATE",(order['id'],))
-                if b['status'] != PENDING or not b['active'] or show['start_time']<=show['db_now'] or show['status']!='Mở bán':
-                    abort(409, description="Đơn không còn hiệu lực.")
-                bid = b['id']
-                cursor.execute("UPDATE payments SET status='Thất bại' WHERE booking_id=%s AND status='Đang xử lý'",(bid,))
-                reference = 'DEMO-'+token_hex(16)
-                cursor.execute("INSERT INTO payments (booking_id,amount,method,txn_ref,status,gateway_txn_id,paid_at) VALUES (%s,%s,%s,%s,%s,%s,IF(%s,NOW(),NULL))",
-                    (bid,b['total_amount'],method,reference,'Thành công' if result=='success' else 'Thất bại',reference if result=='success' else None,result=='success'))
-                if result=='success':
-                    cursor.execute("UPDATE bookings SET status='Đã thanh toán' WHERE id=%s",(bid,))
-                    cursor.execute("UPDATE showtime_seats SET status='Đã bán',held_until=NULL WHERE booking_id=%s",(bid,))
-                    notify(cursor,uid,'Vé điện tử',f'Đơn {code} thanh toán mô phỏng thành công.')
-                db.commit()
-            except Exception:
-                db.rollback(); raise
-        if result=='success':
-            send_ticket(bid)
-        return jsonify(order=orders(uid,code)[0], simulated=True, success=result=='success')
 
     @app.post("/api/bookings/<code>/cancel")
     @login_required
@@ -413,25 +366,9 @@ def register_booking_flow(app, get_db, fetch_all, fetch_one, login_required, sen
         if (action not in ("pay","cancel","refund") or not isinstance(reference,str)
                 or (action!="cancel" and not 1<=len(reference.strip())<=64)):
             abort(400, description="Vui lòng nhập mã giao dịch đã đối soát.")
-        if reference.strip().upper().startswith('DEMO-'):
-            abort(400, description='Mã DEMO chỉ dành cho hệ thống mô phỏng.')
         update(bid,action,reference.strip())
         if action=="pay":
             send_ticket(bid)
-        return jsonify(ok=True)
-
-    @app.post("/api/bookings/<code>/resend")
-    @login_required
-    def resend(code):
-        uid = customer()
-        order = fetch_one("SELECT id FROM bookings WHERE booking_code=%s AND user_id=%s AND status='Đã thanh toán'", (code,uid))
-        if not order:
-            abort(404, description="Không tìm thấy vé đã thanh toán.")
-        recent = fetch_one("SELECT id FROM notifications WHERE recipient_id=%s AND type='Vé điện tử' AND channel='email' AND created_at>NOW()-INTERVAL 60 SECOND LIMIT 1", (uid,))
-        if recent:
-            abort(429, description="Vui lòng đợi 60 giây trước khi gửi lại vé.")
-        if not send_ticket(order['id']):
-            abort(503, description="Chưa gửi được email; vé vẫn có trong lịch sử.")
         return jsonify(ok=True)
 
     @app.get("/api/tickets/<code>/qr")

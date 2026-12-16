@@ -6,9 +6,9 @@ from functools import wraps
 import mysql.connector
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, session, g, send_from_directory, abort
+from flask import Flask, jsonify, request, session, g
 from werkzeug.exceptions import HTTPException
-from werkzeug.security import check_password_hash, safe_join
+from werkzeug.security import check_password_hash
 
 
 # =====================================
@@ -64,6 +64,7 @@ def get_db():
 
     return g.db
 
+
 @app.teardown_appcontext
 def close_db(error=None):
     connection = g.pop("db", None)
@@ -117,7 +118,6 @@ def public_user(user):
         ),
 
         "role": ROLE_MAP.get(user["role"], "customer"),
-        "hasPassword": bool(user.get("password_hash")),
     }
 
 
@@ -207,17 +207,7 @@ def disable_api_cache(response):
 @app.get("/")
 def home():
     return app.send_static_file("index.html")
-# =====================================
-# ẢNH POSTER, ICON (public/assets)
-# =====================================
 
-@app.get("/assets/<path:filename>")
-def assets_files(filename):
-    for folder in (BASE_DIR / "assets", BASE_DIR / "public" / "assets"):
-        path = safe_join(str(folder), filename)
-        if path and os.path.isfile(path):
-            return send_from_directory(str(folder), filename)
-    abort(404)
 
 # =====================================
 # KIỂM TRA KẾT NỐI DATABASE
@@ -272,10 +262,10 @@ def login():
                 AND locked_until > NOW()
             ) AS temporarily_locked
         FROM users
-        WHERE email = %s OR phone = %s
+        WHERE email = %s
         LIMIT 1
         """,
-        (email.strip().lower(), email.strip()),
+        (email.strip().lower(),),
     )
 
     password_matches = False
@@ -289,18 +279,7 @@ def login():
         except (ValueError, TypeError):
             password_matches = False
 
-    if user and is_locked(user):
-        return jsonify({"message": "Tài khoản đang bị khóa."}), 403
-
     if not password_matches:
-        if user:
-            connection = get_db()
-            with connection.cursor() as cursor:
-                cursor.execute("""UPDATE users SET
-                    failed_attempts=CASE WHEN locked_until IS NOT NULL AND locked_until<=NOW() THEN 1 ELSE failed_attempts+1 END,
-                    locked_until=CASE WHEN failed_attempts>=5 THEN NOW()+INTERVAL 15 MINUTE ELSE NULL END
-                    WHERE id=%s AND status='Hoạt động' AND (locked_until IS NULL OR locked_until<=NOW())""", (user["id"],))
-                connection.commit()
         return jsonify({
             "message": "Email hoặc mật khẩu không chính xác."
         }), 401
@@ -319,7 +298,7 @@ def login():
             UPDATE users
             SET
                 last_login_at = NOW(),
-                failed_attempts = 0, locked_until = NULL
+                failed_attempts = 0
             WHERE id = %s
             """,
             (user["id"],),
@@ -387,7 +366,7 @@ def movies():
             actors,
             description,
             age_rating,
-            poster_url, trailer_url,
+            poster_url,
             status,
             (
                 SELECT ROUND(AVG(r.stars), 1) FROM reviews r
@@ -429,7 +408,6 @@ def movies():
             ),
             "reviewCount": int(movie.get("review_count") or 0),
             "status": movie["status"],
-            "trailer": movie.get("trailer_url") or "",
 
             "image": (
                 poster.rsplit("/", 1)[-1]
@@ -477,12 +455,6 @@ def admin_users():
 # =====================================
 # PHIM NỔI BẬT (DOANH THU CAO NHẤT TỪ SQL)
 # =====================================
-
-@app.get("/api/movies/<int:movie_id>/reviews")
-def public_reviews(movie_id):
-    rows=fetch_all("""SELECT r.stars,r.comment,r.created_at,u.full_name FROM reviews r JOIN users u ON u.id=r.user_id JOIN movies m ON m.id=r.movie_id WHERE r.movie_id=%s AND r.status='Đã duyệt' AND m.status<>'Ngừng chiếu' ORDER BY r.id DESC LIMIT 50""",(movie_id,))
-    return jsonify(reviews=[{"stars":r['stars'],"comment":r['comment'] or '',"name":r['full_name'],"date":r['created_at'].date().isoformat()} for r in rows])
-
 
 @app.get("/api/featured")
 def featured_movies():
@@ -704,9 +676,8 @@ def showtime_seats(showtime_id):
     showtime = fetch_one(
         """
         SELECT s.id, s.format, s.room_id, s.start_time>NOW() AS future
-        FROM showtimes s JOIN rooms r ON r.id=s.room_id JOIN cinemas c ON c.id=r.cinema_id
-        JOIN movies m ON m.id=s.movie_id
-        WHERE s.id = %s AND s.status='Mở bán' AND c.status='Hoạt động' AND m.status<>'Ngừng chiếu' 
+        FROM showtimes s
+        WHERE s.id = %s
         """,
         (showtime_id,),
     )
